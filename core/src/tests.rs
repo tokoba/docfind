@@ -1,3 +1,19 @@
+//! # Docfind Core Tests
+//!
+//! Comprehensive test suite for the docfind_core library.
+//!
+//! This test module is organized into the following sections:
+//!
+//! 1. **FsstStrVec Tests** - Basic sanity tests for FSST compression
+//! 2. **Document Structure Tests** - Document creation and serialization
+//! 3. **Index Building Tests** - Index construction with various document sets
+//! 4. **Index Serialization Tests** - Serialization and deserialization roundtrips
+//! 5. **Simple Search Tests** - Single-word and case-insensitive search
+//! 6. **Multi-word and Phrase Search Tests** - Complex query handling
+//! 7. **Ranking and Relevance Tests** - Score-based result ordering
+//! 8. **Complex Search Query Tests** - Technical terms, special characters, numbers
+//! 9. **Edge Cases and Stress Tests** - Large datasets, empty fields, typos
+
 mod tests {
 	use crate::Index;
 	use crate::{Document, FsstStrVec};
@@ -7,6 +23,12 @@ mod tests {
 	// SECTION 1: Basic Sanity Tests - FsstStrVec
 	// ========================================================================
 
+	/// Tests basic functionality of FsstStrVec compression and decompression.
+	///
+	/// Verifies that:
+	/// - Strings can be compressed and decompressed correctly
+	/// - Random access works for all indices
+	/// - Length is correctly reported
 	#[test]
 	fn test_fsst_str_vec_basic() {
 		// Simple sanity test for FsstStrVec
@@ -22,6 +44,10 @@ mod tests {
 		assert_eq!(vec.get(3), Some("search".to_string()));
 	}
 
+	/// Tests that FsstStrVec correctly handles out-of-bounds access.
+	///
+	/// Verifies that accessing indices beyond the vector length returns `None`
+	/// rather than panicking or returning invalid data.
 	#[test]
 	fn test_fsst_str_vec_out_of_bounds() {
 		// Test that getting an out-of-bounds index returns None
@@ -69,6 +95,12 @@ mod tests {
 		assert_eq!(vec.get(2), Some(strings[2].to_string()));
 	}
 
+	/// Tests that FsstStrVec correctly handles Unicode strings.
+	///
+	/// FSST compression should preserve UTF-8 encoding, including:
+	/// - Multi-byte characters (Chinese, Japanese, etc.)
+	/// - Emoji characters
+	/// - Accented characters
 	#[test]
 	fn test_fsst_str_vec_unicode() {
 		// Test with Unicode strings
@@ -85,6 +117,9 @@ mod tests {
 	// SECTION 2: Document Structure Tests
 	// ========================================================================
 
+	/// Tests basic Document struct creation and field access.
+	///
+	/// Verifies that all document fields are correctly stored and accessible.
 	#[test]
 	fn test_document_creation() {
 		// Test that we can create Document structs
@@ -131,6 +166,12 @@ mod tests {
 	// SECTION 3: Index Building Tests
 	// ========================================================================
 
+	/// Tests building an index with a small set of documents.
+	///
+	/// Verifies that:
+	/// - Index builds successfully
+	/// - All document strings are stored (4 per document: title, category, href, body)
+	/// - Keywords are extracted and indexed
 	#[test]
 	fn test_build_index_simple() {
 		// Test building a simple index with a few documents
@@ -286,6 +327,12 @@ mod tests {
 	// SECTION 5: Simple Search Tests
 	// ========================================================================
 
+	/// Tests single-word search functionality.
+	///
+	/// Verifies that:
+	/// - Search returns matching documents
+	/// - Most relevant document appears first
+	/// - Document fields are correctly reconstructed
 	#[test]
 	fn test_search_single_word() {
 		// Test searching for a single word
@@ -314,6 +361,10 @@ mod tests {
 		assert_eq!(results[0].href, "/docs/rust");
 	}
 
+	/// Tests that search is case-insensitive.
+	///
+	/// Verifies that queries in different cases (lowercase, uppercase, mixed)
+	/// all return the same results.
 	#[test]
 	fn test_search_case_insensitive() {
 		// Test that search is case-insensitive
@@ -451,6 +502,10 @@ mod tests {
 	// SECTION 7: Ranking and Relevance Tests
 	// ========================================================================
 
+	/// Tests that documents with title matches rank higher than body-only matches.
+	///
+	/// The ranking system should give higher scores to keywords found in titles
+	/// (score: 90.0) compared to keywords only in the body.
 	#[test]
 	fn test_search_title_match_ranks_higher() {
 		// Test that title matches rank higher than body matches
@@ -772,6 +827,12 @@ mod tests {
 	// SECTION 9: Edge Cases and Stress Tests
 	// ========================================================================
 
+	/// Tests search performance and correctness with a large document set.
+	///
+	/// Creates 100+ documents and verifies that:
+	/// - Index can handle larger datasets
+	/// - Search still finds the correct document
+	/// - Performance remains acceptable
 	#[test]
 	fn test_search_many_documents() {
 		// Test with a larger number of documents
@@ -847,6 +908,10 @@ mod tests {
 		assert!(!results.is_empty());
 	}
 
+	/// Tests fuzzy search with Levenshtein distance.
+	///
+	/// Verifies that search can find keywords even with typos (edit distance ≤ 1).
+	/// For example, "lamguage" should match "language".
 	#[test]
 	fn test_search_with_typo() -> Result<(), Box<dyn std::error::Error>> {
 		let document_strings = FsstStrVec::from_strings(&vec![

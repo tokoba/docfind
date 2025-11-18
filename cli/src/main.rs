@@ -1,3 +1,32 @@
+//! # Docfind CLI
+//!
+//! Command-line tool for building document search indexes and embedding them into WebAssembly modules.
+//!
+//! This tool performs the following operations:
+//! 1. Reads a JSON file containing documents
+//! 2. Builds a searchable index using the docfind_core library
+//! 3. Parses a pre-built WASM module (docfind_bg.wasm)
+//! 4. Embeds the index data directly into the WASM module's memory
+//! 5. Patches global variables to point to the embedded index
+//! 6. Outputs the modified WASM module and JavaScript bindings
+//!
+//! ## Usage
+//!
+//! ```bash
+//! docfind <documents.json> <outdir>
+//! ```
+//!
+//! ## Arguments
+//!
+//! - `documents.json`: Path to JSON file containing array of Document objects
+//! - `outdir`: Output directory for generated files (docfind.js and docfind_bg.wasm)
+//!
+//! ## Output
+//!
+//! The tool generates two files in the output directory:
+//! - `docfind.js`: JavaScript bindings for the WASM module
+//! - `docfind_bg.wasm`: Modified WASM module with embedded index data
+
 use docfind_core::Document;
 use std::io::Write;
 use std::path::Path;
@@ -5,27 +34,76 @@ use std::{collections::HashMap, fs::File};
 use wasm_encoder::{ConstExpr, DataSection, MemorySection, MemoryType};
 use wasmparser::{Parser, Payload};
 
+/// Represents a WASM data segment.
+///
+/// Data segments can be either passive (loaded on demand) or active (loaded at instantiation).
 #[derive(Debug)]
 enum WasmDataSegment {
+	/// Passive data segment that can be loaded dynamically
 	Passive(Vec<u8>),
+
+	/// Active data segment that is loaded at module instantiation
 	Active {
+		/// Index of the memory to initialize
 		memory_index: u32,
+
+		/// Constant expression defining the offset in memory
 		offset: ConstExpr,
+
+		/// The actual data bytes
 		data: Vec<u8>,
+
+		/// Cached i32 constant offset value (if the offset is an i32.const)
 		i32const_offset: Option<i32>,
 	},
 }
 
-/// Represents different types of WASM sections we care about
+/// Represents different types of WASM sections we care about during processing.
+///
+/// We parse and reconstruct specific sections to embed the index data, while
+/// passing through other sections unchanged.
 #[derive(Debug)]
 enum WasmSection {
+	/// Data section containing data segments
 	Data(Vec<WasmDataSegment>),
+
+	/// Data count section (required when data section is present)
 	DataCount(u32),
+
+	/// Memory section defining linear memory
 	Memory,
-	Raw { id: u8, data: Vec<u8> },
+
+	/// Any other section that we pass through unchanged
+	Raw {
+		/// Section ID
+		id: u8,
+
+		/// Raw section bytes
+		data: Vec<u8>,
+	},
 }
 
-/// Convert a wasmparser ConstExpr to a wasm_encoder ConstExpr
+/// Converts a `wasmparser::ConstExpr` to a `wasm_encoder::ConstExpr`.
+///
+/// This function handles the most common constant expression types used in WASM:
+/// - Integer constants (i32, i64)
+/// - Float constants (f32, f64)
+/// - Global references
+/// - Null references
+/// - Function references
+///
+/// # Arguments
+///
+/// * `expr` - The const expression to convert
+///
+/// # Returns
+///
+/// * `Ok(ConstExpr)` - Successfully converted expression
+/// * `Err` - Error reading the expression operators
+///
+/// # Note
+///
+/// For unsupported operators, returns an empty raw ConstExpr
 fn convert_const_expr(
 	expr: &wasmparser::ConstExpr,
 ) -> Result<ConstExpr, Box<dyn std::error::Error>> {
@@ -74,6 +152,72 @@ fn convert_const_expr(
 	Ok(ConstExpr::raw(vec![]))
 }
 
+/// Main entry point for the docfind CLI tool.
+///
+/// This function orchestrates the entire index building and WASM embedding process:
+///
+/// # Process Flow
+///
+/// 1. **Parse Command Line Arguments**
+///    - Expects exactly 2 arguments: input JSON path and output directory
+///
+/// 2. **Build Search Index**
+///    - Reads documents from JSON file
+///    - Builds searchable index using `docfind_core::build_index`
+///    - Serializes index to bytes using postcard format
+///
+/// 3. **Parse WASM Module**
+///    - Reads embedded WASM module (docfind_bg.wasm)
+///    - Extracts all sections (memory, data, exports, globals, etc.)
+///    - Identifies INDEX_BASE and INDEX_LEN global variables
+///    - Collects i32 global constant values
+///
+/// 4. **Calculate Memory Requirements**
+///    - Determines current memory size in WASM pages (64KB each)
+///    - Calculates additional pages needed for index data
+///    - Computes base address for index in linear memory
+///
+/// 5. **Patch WASM Module**
+///    - Increases memory size to accommodate index
+///    - Adds new active data segment containing index bytes
+///    - Patches existing data segments that contain INDEX_BASE/INDEX_LEN globals
+///    - Increments data count section
+///
+/// 6. **Validate and Write Output**
+///    - Validates the modified WASM module
+///    - Writes JavaScript bindings to `docfind.js`
+///    - Writes modified WASM to `docfind_bg.wasm`
+///
+/// # Arguments
+///
+/// Command line arguments (via `std::env::args`):
+/// - `args[1]`: Path to input JSON file containing documents
+/// - `args[2]`: Output directory path
+///
+/// # Returns
+///
+/// * `Ok(())` - Successfully built and embedded index
+/// * `Err` - Error during processing (file I/O, parsing, validation, etc.)
+///
+/// # Errors
+///
+/// This function can return errors for:
+/// - Invalid command line arguments
+/// - File I/O errors (reading/writing files)
+/// - JSON deserialization errors
+/// - Index building errors
+/// - WASM parsing/encoding errors
+/// - WASM validation errors
+///
+/// # Example
+///
+/// ```bash
+/// $ docfind ./documents.json ./output
+/// Extracted 150 unique keywords
+/// Index size: 52428 bytes
+/// Indexing completed in: 125ms
+/// WASM creation completed in: 45ms
+/// ```
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let args: Vec<String> = std::env::args().collect();
 

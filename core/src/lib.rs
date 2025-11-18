@@ -1,21 +1,106 @@
+//! # Docfind Core Library
+//!
+//! This library provides core functionality for building and searching a compressed document index.
+//! It uses FSST (Fast Static Symbol Table) compression for efficient string storage and FST
+//! (Finite State Transducer) for fast keyword-based search.
+//!
+//! ## Features
+//!
+//! - **FSST Compression**: Efficiently compress document strings using FSST algorithm
+//! - **Keyword Extraction**: Automatic keyword extraction using RAKE (Rapid Automatic Keyword Extraction)
+//! - **Fuzzy Search**: Levenshtein distance-based fuzzy matching for search queries
+//! - **Ranking**: Score-based document ranking for search results
+//!
+//! ## Example
+//!
+//! ```ignore
+//! use docfind_core::{Document, build_index, search};
+//!
+//! let documents = vec![
+//!     Document {
+//!         title: "Rust Programming".to_string(),
+//!         category: "Documentation".to_string(),
+//!         href: "/docs/rust".to_string(),
+//!         body: "Learn Rust programming language".to_string(),
+//!         keywords: Some(vec!["rust".to_string()]),
+//!     },
+//! ];
+//!
+//! let index = build_index(documents)?;
+//! let results = search(&index, "rust", 10)?;
+//! ```
+
 use serde::{Deserialize, Serialize};
 
 #[cfg(any(feature = "cli", feature = "wasm", test))]
 use std::collections::HashMap;
 
 /// A minimal FSST-compressed vector of UTF-8 strings with random access.
+///
+/// `FsstStrVec` stores multiple strings in a compressed format using the FSST (Fast Static Symbol Table)
+/// compression algorithm. It trains a compression dictionary on the input strings and stores both
+/// the compressed data and the dictionary for later decompression.
+///
+/// # Compression Details
+///
+/// - Trains an FSST compressor on all input strings
+/// - Stores each string independently for random access
+/// - Maintains offsets for O(1) access to individual strings
+/// - Preserves UTF-8 encoding through compression/decompression
+///
+/// # Memory Layout
+///
+/// - `dict_syms`: Symbol table (8 bytes per symbol)
+/// - `dict_lens`: Length of each symbol
+/// - `offsets`: Start position of each compressed string
+/// - `data`: Concatenated compressed strings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FsstStrVec {
-	// FSST dictionary we trained (as raw bytes for compact serde)
+	/// FSST symbol table stored as raw bytes for compact serialization.
+	/// Each symbol is 8 bytes (u64) in little-endian format.
 	dict_syms: Vec<[u8; 8]>,
+
+	/// Length of each symbol in the dictionary.
+	/// Used together with `dict_syms` to reconstruct the FSST decompressor.
 	dict_lens: Vec<u8>,
-	// Concatenated compressed payload and per-item offsets
-	offsets: Vec<u32>, // offsets[i] = start of item i in `data`
+
+	/// Offset positions in the compressed data for each string.
+	/// `offsets[i]` points to the start of the i-th compressed string in `data`.
+	offsets: Vec<u32>,
+
+	/// Concatenated compressed string data.
+	/// All compressed strings are stored sequentially in this buffer.
 	data: Vec<u8>,
 }
 
 impl FsstStrVec {
-	/// Train FSST on `strings` and build the compressed vector.
+	/// Creates a new `FsstStrVec` by training an FSST compressor on the provided strings.
+	///
+	/// This function trains an FSST compression dictionary on all input strings and then
+	/// compresses each string individually, storing them in a format that allows random access.
+	///
+	/// # Arguments
+	///
+	/// * `strings` - A slice of string-like items to compress
+	///
+	/// # Returns
+	///
+	/// A new `FsstStrVec` containing the compressed strings and dictionary
+	///
+	/// # Examples
+	///
+	/// ```ignore
+	/// let strings = vec!["hello", "world", "rust"];
+	/// let vec = FsstStrVec::from_strings(&strings);
+	/// assert_eq!(vec.len(), 3);
+	/// ```
+	///
+	/// # Implementation Details
+	///
+	/// 1. Trains an FSST compressor on all input strings
+	/// 2. Compresses each string independently
+	/// 3. Stores offsets for O(1) random access
+	/// 4. Converts symbol table to raw bytes for efficient serialization
 	#[cfg(any(feature = "cli", test))]
 	fn from_strings(strings: &[impl AsRef<str>]) -> Self {
 		// 1) Train a compressor on the corpus.
@@ -49,12 +134,47 @@ impl FsstStrVec {
 		}
 	}
 
-	/// Number of strings
+	/// Returns the number of strings stored in this vector.
+	///
+	/// # Examples
+	///
+	/// ```ignore
+	/// let vec = FsstStrVec::from_strings(&["a", "b", "c"]);
+	/// assert_eq!(vec.len(), 3);
+	/// ```
 	pub fn len(&self) -> usize {
 		self.offsets.len()
 	}
 
-	/// Random access: decode item i into an owned String.
+	/// Retrieves and decompresses the string at the given index.
+	///
+	/// This method provides random access to individual strings by:
+	/// 1. Looking up the compressed data range using stored offsets
+	/// 2. Reconstructing the FSST decompressor from the stored dictionary
+	/// 3. Decompressing the data back to UTF-8
+	///
+	/// # Arguments
+	///
+	/// * `i` - Index of the string to retrieve
+	///
+	/// # Returns
+	///
+	/// * `Some(String)` - The decompressed string if the index is valid
+	/// * `None` - If the index is out of bounds
+	///
+	/// # Panics
+	///
+	/// Panics if the decompressed data is not valid UTF-8 (should never happen if
+	/// the original input was UTF-8, as FSST preserves UTF-8 validity).
+	///
+	/// # Examples
+	///
+	/// ```ignore
+	/// let vec = FsstStrVec::from_strings(&["hello", "world"]);
+	/// assert_eq!(vec.get(0), Some("hello".to_string()));
+	/// assert_eq!(vec.get(1), Some("world".to_string()));
+	/// assert_eq!(vec.get(2), None);
+	/// ```
 	pub fn get(&self, i: usize) -> Option<String> {
 		if i >= self.len() {
 			return None;
@@ -81,39 +201,172 @@ impl FsstStrVec {
 	}
 }
 
+/// Represents a searchable document with metadata.
+///
+/// Each document contains textual content and metadata that will be indexed
+/// for search. The document fields are stored in FSST-compressed format in the index.
+///
+/// # Fields
+///
+/// * `title` - The document's title (weighted highly in search ranking)
+/// * `category` - The document's category for organization
+/// * `href` - URL or path to the document
+/// * `body` - The main content of the document
+/// * `keywords` - Optional explicit keywords (given highest priority in ranking)
+///
+/// # Serialization
+///
+/// This struct uses camelCase for JSON serialization to match JavaScript conventions.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Document {
+	/// The title of the document
 	pub title: String,
+
+	/// The category this document belongs to
 	pub category: String,
+
+	/// The hyperlink reference (URL or path) to this document
 	pub href: String,
+
+	/// The main body content of the document
 	pub body: String,
+
+	/// Optional explicit keywords for this document.
+	/// These keywords receive the highest ranking score (100.0) during indexing.
 	pub keywords: Option<Vec<String>>,
 }
 
+/// The main search index structure.
+///
+/// `Index` combines multiple data structures for efficient document search:
+/// - FST (Finite State Transducer) for fast keyword lookup
+/// - FSST-compressed storage for document strings
+/// - Inverted index mapping keywords to documents with scores
+///
+/// # Structure
+///
+/// The index uses a two-level lookup:
+/// 1. FST maps keyword → keyword index
+/// 2. `keyword_to_documents` maps keyword index → list of (document index, score) pairs
+/// 3. `document_strings` contains compressed document data
+///
+/// # Memory Layout
+///
+/// Document strings are stored sequentially in groups of 4:
+/// - `document_index * 4 + 0`: title
+/// - `document_index * 4 + 1`: category
+/// - `document_index * 4 + 2`: href
+/// - `document_index * 4 + 3`: body
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Index {
-	/// FST vector for keyword to entry index
+	/// FST (Finite State Transducer) mapping keywords to their index positions.
+	/// Stored as raw bytes for compact serialization.
 	fst: Vec<u8>,
 
-	/// FSST string vector of all document strings
+	/// FSST-compressed storage of all document strings.
+	/// Contains title, category, href, and body for each document in sequence.
 	document_strings: FsstStrVec,
 
-	/// Vector of keyword to document index entries
+	/// Inverted index mapping keyword indices to document references.
+	/// Each entry contains (document_index, score) pairs sorted by score descending.
 	keyword_to_documents: Vec<Vec<(usize, u8)>>,
 }
 
 impl Index {
+	/// Deserializes an `Index` from a byte slice.
+	///
+	/// Uses the `postcard` format for efficient binary serialization.
+	///
+	/// # Arguments
+	///
+	/// * `bytes` - Serialized index data
+	///
+	/// # Returns
+	///
+	/// * `Ok(Index)` - Successfully deserialized index
+	/// * `Err` - Deserialization error
+	///
+	/// # Examples
+	///
+	/// ```ignore
+	/// let serialized = index.to_bytes()?;
+	/// let index = Index::from_bytes(&serialized)?;
+	/// ```
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
 		let index: Index = postcard::from_bytes(bytes)?;
 		Ok(index)
 	}
 
+	/// Serializes this `Index` into a byte vector.
+	///
+	/// Uses the `postcard` format for efficient binary serialization.
+	/// The resulting bytes can be embedded in WASM or saved to disk.
+	///
+	/// # Returns
+	///
+	/// * `Ok(Vec<u8>)` - Serialized index data
+	/// * `Err` - Serialization error
+	///
+	/// # Examples
+	///
+	/// ```ignore
+	/// let bytes = index.to_bytes()?;
+	/// std::fs::write("index.bin", &bytes)?;
+	/// ```
 	pub fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 		Ok(postcard::to_allocvec(self)?)
 	}
 }
 
+/// Builds a searchable index from a collection of documents.
+///
+/// This function performs the following steps:
+/// 1. Extracts keywords from documents using RAKE (Rapid Automatic Keyword Extraction)
+/// 2. Assigns scores to keywords based on their source:
+///    - Explicit keywords: 100.0 (highest priority)
+///    - Title keywords: 90.0
+///    - Body keywords (single words): up to 5 words with RAKE scores
+///    - Body keywords (two-word phrases): up to 3 phrases with RAKE scores
+/// 3. Builds an FST for fast keyword lookup
+/// 4. Creates an inverted index mapping keywords to documents
+/// 5. Compresses all document strings using FSST
+///
+/// # Arguments
+///
+/// * `documents` - Vector of documents to index
+///
+/// # Returns
+///
+/// * `Ok(Index)` - Successfully built index
+/// * `Err` - Error during index construction (e.g., FST building, file I/O for stop words)
+///
+/// # Keyword Extraction Details
+///
+/// - Uses English stop words list to filter common words
+/// - Title keywords are extracted from whitespace-separated words
+/// - Body keywords are extracted using RAKE algorithm with budget limits:
+///   - Up to 5 single-word keywords
+///   - Up to 3 two-word phrase keywords
+/// - Keywords are normalized to lowercase and stripped of non-alphanumeric characters
+///
+/// # Examples
+///
+/// ```ignore
+/// use docfind_core::{Document, build_index};
+///
+/// let documents = vec![
+///     Document {
+///         title: "Rust Guide".to_string(),
+///         category: "Programming".to_string(),
+///         href: "/rust-guide".to_string(),
+///         body: "Learn Rust programming language".to_string(),
+///         keywords: Some(vec!["rust".to_string()]),
+///     },
+/// ];
+///
+/// let index = build_index(documents)?;
+/// ```
 #[cfg(any(feature = "cli", test))]
 pub fn build_index(documents: Vec<Document>) -> Result<Index, Box<dyn std::error::Error>> {
 	use std::collections::HashSet;
@@ -236,6 +489,60 @@ pub fn build_index(documents: Vec<Document>) -> Result<Index, Box<dyn std::error
 	})
 }
 
+/// Searches the index for documents matching the query.
+///
+/// This function performs fuzzy keyword-based search with the following features:
+/// - Case-insensitive matching
+/// - Levenshtein distance-based fuzzy matching (edit distance ≤ 1)
+/// - Prefix matching for partial words
+/// - Multi-word query support
+/// - Score-based ranking
+///
+/// # Search Algorithm
+///
+/// 1. Parse query into individual words (normalized to lowercase, stripped of punctuation)
+/// 2. For each query word, find matching keywords using:
+///    - Levenshtein automaton (allows 1 character difference)
+///    - Prefix matching (finds words starting with the query)
+/// 3. Collect matching keywords, preferring shorter matches
+/// 4. Aggregate document scores across all matching keywords
+/// 5. Sort results by score (descending) and return top N documents
+///
+/// # Arguments
+///
+/// * `index` - The search index to query
+/// * `query` - Search query string (can contain multiple words)
+/// * `max_results` - Maximum number of results to return
+///
+/// # Returns
+///
+/// * `Ok(Vec<Document>)` - List of matching documents sorted by relevance
+/// * `Err` - Error during search (e.g., FST error, decompression error)
+///
+/// # Scoring
+///
+/// Document scores are accumulated from all matching keywords. Higher scores indicate:
+/// - More keyword matches
+/// - Matches on higher-weighted keywords (explicit > title > body)
+/// - Multiple occurrences of query terms
+///
+/// # Examples
+///
+/// ```ignore
+/// use docfind_core::{build_index, search, Document};
+///
+/// let documents = vec![/* ... */];
+/// let index = build_index(documents)?;
+///
+/// // Single word search
+/// let results = search(&index, "rust", 10)?;
+///
+/// // Multi-word search
+/// let results = search(&index, "rust programming", 10)?;
+///
+/// // Fuzzy search (finds "rust" even with typo)
+/// let results = search(&index, "rast", 10)?;
+/// ```
 #[cfg(any(feature = "wasm", test))]
 pub fn search(
 	index: &Index,
